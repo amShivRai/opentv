@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import JSZip from 'jszip';
 import { makeValidPng } from './fixtures/media.ts';
 import { exportProjectZip, importProjectZip } from '../server/projects/archive.ts';
+import { lightweightAssets } from '../server/projects/archive-output.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 
 async function fixture(t: TestContext) {
@@ -143,6 +144,22 @@ for (const suffix of ['\u3000', ' ']) {
       assert.equal('assetPath' in asset ? asset.assetPath : asset.relativePath, rel);
     }
     assert.deepEqual(await readFile(await store.resolveAssetAbsolutePath(imported.project.id, rel)), png);
+  });
+}
+
+for (const depth of [1, 110]) {
+  test(`lightweight export keeps metadata siblings together at depth ${depth}`, async t => {
+    const { store, project } = await fixture(t);
+    const assets = lightweightAssets(store, project.id);
+    const folder = 'assets/' + '__MACOSX/'.repeat(depth) + 'images/';
+    const refs = ['a.png', 'b.png'].map(name => ({ relativePath: folder + name }));
+    for (const ref of refs) assets.add(ref, 'relativePath');
+    await assets.resolve([]);
+
+    const [a, b] = refs.map(ref => ref.relativePath);
+    assert.notEqual(a, b);
+    assert.ok(Buffer.byteLength(a) < 255);
+    assert.equal(path.posix.dirname(a), path.posix.dirname(b));
   });
 }
 

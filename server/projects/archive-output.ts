@@ -92,14 +92,18 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
 
     // Decide after resolving every spelling, so a lone legacy trailing dot survives.
+    const metadataDir = randomUUID();
     for (const source of new Set(sources.values())) {
       const name = archiveFileTarget(source);
       if (!name) continue;
       const alias = name !== source && targets.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
-      // Dropping a directory can turn a sibling file into a parent directory.
-      const dir = path.posix.dirname(source).split('/')
-        .map(part => isArchiveMetadata(part) ? randomUUID() : part).join('/');
+      // Keep the safe prefix, but share one short folder for the whole metadata
+      // subtree. The unique leaf names already keep its files distinct.
+      const parts = path.posix.dirname(source).split('/');
+      const reserved = parts.findIndex(isArchiveMetadata);
+      if (reserved >= 0) parts.splice(reserved, parts.length - reserved, metadataDir);
+      const dir = parts.join('/');
       const id = randomUUID();
       const leaf = id + path.posix.extname(name);
       const dest = dir + '/' + (Buffer.byteLength(leaf) <= 255 ? leaf : id);
