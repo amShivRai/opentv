@@ -305,7 +305,7 @@ async function projectArchive(
 
   const serialize = await archiveSerializer(project.rootDir);
 
-  const inlinedAssets = new Map<string, { absPath: string; targetRelPath: string; ref: AssetRef }>();
+  const inlinedAssets = new Map<string, { absPath: string; targetRoot: string; targetRelPath: string; ref: AssetRef }>();
   // An earlier import may already own the same shared path. Give this snapshot its own namespace.
   const snapshotId = randomUUID();
   const missingPath = missingPathAllocator();
@@ -328,8 +328,8 @@ async function projectArchive(
     const info = await stat(sourceAbs).catch(() => null);
     if (!info?.isFile()) return ref;
 
-    const stripped = sourcePath.replace(/^assets\//, '');
-    const targetRelPath = `assets/shared/${ref.sourceProjectId}/${snapshotId}/${stripped}`;
+    const targetRoot = `assets/shared/${ref.sourceProjectId}/${snapshotId}`;
+    const targetRelPath = `${targetRoot}/${sourcePath.replace(/^assets\//, '')}`;
     if (!isSafeArchiveRelativePath(targetRelPath)) return ref;
 
     const key = `${ref.sourceProjectId}:${sourcePath}`;
@@ -337,7 +337,7 @@ async function projectArchive(
     delete copy.sourceProjectId;
     if (!isExternalAssetUrl(copy.url)) delete copy.url;
     if (!inlinedAssets.has(key)) {
-      inlinedAssets.set(key, { absPath: sourceAbs, targetRelPath, ref: copy });
+      inlinedAssets.set(key, { absPath: sourceAbs, targetRoot, targetRelPath, ref: copy });
     }
     return copy;
   };

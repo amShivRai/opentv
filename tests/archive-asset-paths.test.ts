@@ -147,19 +147,22 @@ for (const suffix of ['\u3000', ' ']) {
   });
 }
 
-for (const depth of [1, 110]) {
-  test(`lightweight export keeps metadata siblings together at depth ${depth}`, async t => {
+for (const shared of [false, true]) {
+  test(`renamed ${shared ? 'shared' : 'local'} assets use one short folder per root`, async t => {
     const { store, project } = await fixture(t);
     const assets = lightweightAssets(store, project.id);
-    const folder = 'assets/' + '__MACOSX/'.repeat(depth) + 'images/';
-    const refs = ['a.png', 'b.png'].map(name => ({ relativePath: folder + name }));
+    const targetRoot = shared ? 'assets/shared/source/snapshot' : 'assets';
+    const parents = ['batch-1', 'batch-2', 'deep/'.repeat(800) + 'last', '__MACOSX/'.repeat(110) + 'images'];
+    const refs = parents.map(parent => ({ relativePath: `${targetRoot}/${parent}/__MACOSX/x.png` }));
     for (const ref of refs) assets.add(ref, 'relativePath');
-    await assets.resolve([]);
+    const files = refs.map(ref => ({ targetRoot, targetRelPath: ref.relativePath }));
+    await assets.resolve(shared ? files : []);
 
-    const [a, b] = refs.map(ref => ref.relativePath);
-    assert.notEqual(a, b);
-    assert.ok(Buffer.byteLength(a) < 255);
-    assert.equal(path.posix.dirname(a), path.posix.dirname(b));
+    const paths = refs.map(ref => ref.relativePath);
+    assert.equal(new Set(paths).size, refs.length);
+    assert.equal(new Set(paths.map(p => path.posix.dirname(p))).size, 1);
+    assert.equal(path.posix.dirname(path.posix.dirname(paths[0])), targetRoot);
+    if (shared) assert.deepEqual(files.map(file => file.targetRelPath), paths);
   });
 }
 

@@ -79,7 +79,7 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     deferred.set(value, fields);
   };
 
-  async function resolve(inlined: Iterable<{ targetRelPath: string }>) {
+  async function resolve(inlined: Iterable<{ targetRelPath: string; targetRoot: string }>) {
     // Shared paths are already ZIP destinations, never local files to look up.
     const shared = new Map(Array.from(inlined, file => [file.targetRelPath, file]));
     const sources = new Map<string, string>();
@@ -92,24 +92,21 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
 
     // Decide after resolving every spelling, so a lone legacy trailing dot survives.
-    const metadataDir = randomUUID();
+    const renamedDir = randomUUID();
     for (const source of new Set(sources.values())) {
       const name = archiveFileTarget(source);
       if (!name) continue;
       const alias = name !== source && targets.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
-      // Keep the safe prefix, but share one short folder for the whole metadata
-      // subtree. The unique leaf names already keep its files distinct.
-      const parts = path.posix.dirname(source).split('/');
-      const reserved = parts.findIndex(isArchiveMetadata);
-      if (reserved >= 0) parts.splice(reserved, parts.length - reserved, metadataDir);
-      const dir = parts.join('/');
+      // Reusing a short directory per asset root bounds both ZIP entry count
+      // and path length, even when the original files have different parents.
+      const file = shared.get(source);
+      const dir = (file?.targetRoot ?? 'assets') + '/' + renamedDir;
       const id = randomUUID();
       const leaf = id + path.posix.extname(name);
       const dest = dir + '/' + (Buffer.byteLength(leaf) <= 255 ? leaf : id);
       targets.set(source, dest);
       originals.set(dest, source);
-      const file = shared.get(source);
       if (file) file.targetRelPath = dest;
     }
     for (const [value, source] of sources) {
