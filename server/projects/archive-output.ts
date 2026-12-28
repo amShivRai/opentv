@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readdir, stat } from 'node:fs/promises';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
-import type { CanvasDocument } from '../../shared/types.ts';
+import type { CanvasDocument, MissingArchiveAsset } from '../../shared/types.ts';
 import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
 import type { ProjectStore } from './store.ts';
 
@@ -64,6 +64,7 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
 
 export function lightweightAssets(store: ProjectStore, projectId: string) {
   const targets = new Map<string, string>();
+  const originals = new Map<string, string>();
   const deferred = new Map<string, Array<(path: string) => void>>();
   const add: ArchiveAssetVisitor = (record, key) => {
     const value = record[key];
@@ -96,9 +97,14 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
       if (!name) continue;
       const alias = name !== source && targets.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
-      const dir = path.posix.dirname(source).split('/').filter(part => !isArchiveMetadata(part)).join('/');
-      const dest = `${dir}/${randomUUID()}${path.posix.extname(name)}`;
+      // Dropping a directory can turn a sibling file into a parent directory.
+      const dir = path.posix.dirname(source).split('/')
+        .map(part => isArchiveMetadata(part) ? randomUUID() : part).join('/');
+      const id = randomUUID();
+      const leaf = id + path.posix.extname(name);
+      const dest = dir + '/' + (Buffer.byteLength(leaf) <= 255 ? leaf : id);
       targets.set(source, dest);
+      originals.set(dest, source);
       const file = shared.get(source);
       if (file) file.targetRelPath = dest;
     }
@@ -108,7 +114,14 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
     return targets;
   }
-  return { add, resolve };
+
+  // Recovery should point to the file the user can restore.
+  function withSourcePath(item: MissingArchiveAsset) {
+    const relativePath = originals.get(item.relativePath);
+    return relativePath ? { ...item, relativePath } : item;
+  }
+
+  return { add, resolve, withSourcePath };
 }
 
 export const compression = { compression: 'DEFLATE', compressionOptions: { level: 6 } } as const;

@@ -146,8 +146,28 @@ for (const suffix of ['\u3000', ' ']) {
   });
 }
 
+test('missing lightweight images keep their original path on retry', async t => {
+  const { store, project, canvas } = await fixture(t);
+  const relativePath = 'assets/desktop.ini';
+  const ref = { id: 'hero', name: 'Hero', kind: 'image' as const, relativePath, createdAt: project.createdAt };
+  await store.updateCanvas(project.id, canvas.id, { nodes: [{
+    id: 'image', type: 'image', position: { x: 0, y: 0 },
+    data: { label: 'Image', nodeType: 'image', status: 'completed', inputAssets: [ref] },
+  }] });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(exportProjectZip(store, project.id, { mode: 'lightweight' }), {
+      missingAssets: [{ canvasId: canvas.id, canvasName: canvas.name, nodeId: 'image', nodeLabel: 'Image', relativePath }],
+    });
+  }
+});
+
 for (const shared of [false, true]) {
-  for (const names of [['hero.', 'hero'], ['desktop.ini', '__MACOSX/p.png', 'ok.png']]) {
+  for (const names of [
+    ['hero.', 'hero'],
+    ['desktop.ini', '__MACOSX/p.png', 'ok.png'],
+    ['__MACOSX/hero/p.png', 'hero'],
+    ['__MACOSX/p.' + 'x'.repeat(219), '__MACOSX/p.' + '界'.repeat(73)],
+  ]) {
     test(`lightweight ${shared ? 'shared' : 'local'} media survives two exports: ${names.join(', ')}`, async t => {
       const { store, project, canvas } = await fixture(t);
       const source = shared ? (await store.createProject({ name: 'Source' })).project : project;
@@ -186,6 +206,7 @@ for (const shared of [false, true]) {
         for (const [i, ref] of saved.entries()) {
           const rel = ref.relativePath;
           assert.equal(ref.sourceProjectId, undefined);
+          assert.ok(Buffer.byteLength(path.posix.basename(rel)) <= 255);
           assert.equal(index[rel].relativePath, rel);
           assert.deepEqual(await zip.file(root + rel)?.async('nodebuffer'), images[i]);
           assert.deepEqual(await readFile(path.join(imported.project.rootDir, rel)), images[i]);

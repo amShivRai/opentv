@@ -481,7 +481,7 @@ async function projectArchive(
     missing: missingAssets,
   });
   for (const { rel, story } of interactiveRecords) rootFolder.file(rel, serialize(story));
-  if (missingAssets.length) throw new MissingArchiveAssetsError(missingAssets);
+  if (missingAssets.length) throw new MissingArchiveAssetsError(missingAssets.map(assets.withSourcePath));
   // Only explicit local migrations carry history. Public downloads and MCP share the safe default.
   if (includeSessions) {
     await addDirectoryToZip(rootFolder, project.rootDir, PORTABLE_SESSIONS, serialize, { signal });
