@@ -148,7 +148,7 @@ for (const suffix of ['\u3000', ' ']) {
 }
 
 for (const shared of [false, true]) {
-  test(`renamed ${shared ? 'shared' : 'local'} assets use one short folder per root`, async t => {
+  test(`renamed ${shared ? 'shared' : 'local'} assets stay directly under their root`, async t => {
     const { store, project } = await fixture(t);
     const assets = lightweightAssets(store, project.id);
     const targetRoot = shared ? 'assets/shared/source/snapshot' : 'assets';
@@ -160,8 +160,7 @@ for (const shared of [false, true]) {
 
     const paths = refs.map(ref => ref.relativePath);
     assert.equal(new Set(paths).size, refs.length);
-    assert.equal(new Set(paths.map(p => path.posix.dirname(p))).size, 1);
-    assert.equal(path.posix.dirname(path.posix.dirname(paths[0])), targetRoot);
+    for (const p of paths) assert.equal(path.posix.dirname(p), targetRoot);
     if (shared) assert.deepEqual(files.map(file => file.targetRelPath), paths);
   });
 }

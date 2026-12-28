@@ -92,16 +92,14 @@ export function lightweightAssets(store: ProjectStore, projectId: string) {
     }
 
     // Decide after resolving every spelling, so a lone legacy trailing dot survives.
-    const renamedDir = randomUUID();
     for (const source of new Set(sources.values())) {
       const name = archiveFileTarget(source);
       if (!name) continue;
       const alias = name !== source && targets.has(name);
       if (!alias && !isArchiveMetadata(source)) continue;
-      // Reusing a short directory per asset root bounds both ZIP entry count
-      // and path length, even when the original files have different parents.
+      // Write directly under the existing root so renames add no ZIP folders.
       const file = shared.get(source);
-      const dir = (file?.targetRoot ?? 'assets') + '/' + renamedDir;
+      const dir = file?.targetRoot ?? 'assets';
       const id = randomUUID();
       const leaf = id + path.posix.extname(name);
       const dest = dir + '/' + (Buffer.byteLength(leaf) <= 255 ? leaf : id);
