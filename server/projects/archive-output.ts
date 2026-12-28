@@ -1,9 +1,10 @@
 import type JSZip from 'jszip';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readdir, stat } from 'node:fs/promises';
 import { isSafeRelativeAssetPath } from '../../shared/asset-urls.ts';
 import type { CanvasDocument } from '../../shared/types.ts';
-import { archiveFileTarget } from './archive-reader.ts';
+import { archiveFileTarget, isArchiveMetadata } from './archive-reader.ts';
 import type { ProjectStore } from './store.ts';
 
 function safeAssetPath(value: string) {
@@ -62,31 +63,50 @@ export function collectCanvasReferencedPaths(canvas: CanvasDocument, add: Archiv
 }
 
 export function lightweightAssets(store: ProjectStore, projectId: string) {
-  const paths = new Set<string>();
-  const padded = new Map<string, Array<(path: string) => void>>();
+  const targets = new Map<string, string>();
+  const deferred = new Map<string, Array<(path: string) => void>>();
   const add: ArchiveAssetVisitor = (record, key) => {
     const value = record[key];
     if (typeof value !== 'string') return;
     if (value === value.trim()) {
-      if (safeAssetPath(value)) paths.add(value);
-      return;
+      if (!safeAssetPath(value)) return;
+      targets.set(value, value);
+      if (!value.endsWith('.') && !isArchiveMetadata(value)) return;
     }
-    const fields = padded.get(value) ?? [];
+    const fields = deferred.get(value) ?? [];
     fields.push(path => { record[key] = path; });
-    padded.set(value, fields);
+    deferred.set(value, fields);
   };
 
-  // Resolve each spelling once and keep the exported documents in sync with the index.
   async function resolve(inlined: Iterable<{ targetRelPath: string }>) {
-    // Shared destinations are written directly to the ZIP, never to the local project.
-    for (const { targetRelPath } of inlined) padded.delete(targetRelPath);
-    for (const [value, fields] of padded) {
-      const resolved = await resolvePaddedAsset(store, projectId, value);
-      if (!resolved) continue;
-      paths.add(resolved);
-      if (resolved !== value) for (const update of fields) update(resolved);
+    // Shared paths are already ZIP destinations, never local files to look up.
+    const shared = new Map(Array.from(inlined, file => [file.targetRelPath, file]));
+    const sources = new Map<string, string>();
+    for (const value of deferred.keys()) {
+      const source = shared.has(value) || targets.has(value)
+        ? value : await resolvePaddedAsset(store, projectId, value);
+      if (!source) continue;
+      targets.set(source, source);
+      sources.set(value, source);
     }
-    return paths;
+
+    // Decide after resolving every spelling, so a lone legacy trailing dot survives.
+    for (const source of new Set(sources.values())) {
+      const name = archiveFileTarget(source);
+      if (!name) continue;
+      const alias = name !== source && targets.has(name);
+      if (!alias && !isArchiveMetadata(source)) continue;
+      const dir = path.posix.dirname(source).split('/').filter(part => !isArchiveMetadata(part)).join('/');
+      const dest = `${dir}/${randomUUID()}${path.posix.extname(name)}`;
+      targets.set(source, dest);
+      const file = shared.get(source);
+      if (file) file.targetRelPath = dest;
+    }
+    for (const [value, source] of sources) {
+      const dest = targets.get(source)!;
+      if (dest !== value) for (const update of deferred.get(value)!) update(dest);
+    }
+    return targets;
   }
   return { add, resolve };
 }

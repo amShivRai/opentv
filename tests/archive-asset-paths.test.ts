@@ -146,6 +146,56 @@ for (const suffix of ['\u3000', ' ']) {
   });
 }
 
+for (const shared of [false, true]) {
+  for (const names of [['hero.', 'hero'], ['desktop.ini', '__MACOSX/p.png', 'ok.png']]) {
+    test(`lightweight ${shared ? 'shared' : 'local'} media survives two exports: ${names.join(', ')}`, async t => {
+      const { store, project, canvas } = await fixture(t);
+      const source = shared ? (await store.createProject({ name: 'Source' })).project : project;
+      const images = names.map((_, i) => makeValidPng(80 * i, 64, 0));
+      const refs = [];
+      for (const [i, name] of names.entries()) {
+        const relativePath = 'assets/' + name;
+        const file = path.join(source.rootDir, relativePath);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, images[i]);
+        const item = {
+          id: String(i), name, kind: 'image' as const, relativePath, createdAt: source.createdAt,
+          projectId: source.id, projectName: source.name, source: 'local' as const,
+        };
+        await store.updateAssetIndex(source, index => { index[relativePath] = item; });
+        refs.push({ ...item, sourceProjectId: shared ? source.id : undefined,
+          relativePath: i === names.length - 1 ? relativePath : ' ' + relativePath + ' ' });
+      }
+      await store.updateCanvas(project.id, canvas.id, { nodes: [{
+        id: 'image', type: 'image', position: { x: 0, y: 0 },
+        data: { label: 'Image', nodeType: 'image', status: 'completed', outputAssets: refs },
+      }] });
+
+      let current = project;
+      for (let round = 0; round < 2; round++) {
+        const { buffer } = await exportProjectZip(store, current.id, { mode: 'lightweight' });
+        if (shared && !round) await rm(source.rootDir, { recursive: true });
+        await rm(current.rootDir, { recursive: true });
+        const zip = await JSZip.loadAsync(buffer);
+        const root = zip.file(/\/project\.json$/)[0].name.slice(0, -'project.json'.length);
+        const index = JSON.parse(await zip.file(root + 'assets-index.json')!.async('string'));
+        const imported = await importProjectZip(store, buffer);
+        const saved = imported.canvas.nodes[0].data.outputAssets!;
+        assert.equal(saved.length, names.length);
+        assert.equal(zip.file(/\/assets\//).length, names.length);
+        for (const [i, ref] of saved.entries()) {
+          const rel = ref.relativePath;
+          assert.equal(ref.sourceProjectId, undefined);
+          assert.equal(index[rel].relativePath, rel);
+          assert.deepEqual(await zip.file(root + rel)?.async('nodebuffer'), images[i]);
+          assert.deepEqual(await readFile(path.join(imported.project.rootDir, rel)), images[i]);
+        }
+        current = imported.project;
+      }
+    });
+  }
+}
+
 for (const filename of ['12:34.png', 'old..', 'legacy.']) {
   test('lightweight fallback follows archive filename rules for ' + filename, { skip: process.platform === 'win32' }, async t => {
     const { store, project, canvas } = await fixture(t);

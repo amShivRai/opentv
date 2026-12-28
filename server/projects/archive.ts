@@ -164,7 +164,7 @@ async function addDirectoryToZip(
     signal?: AbortSignal;
     canvasFiles?: Set<string>;
     skipFiles?: Set<string>;
-    includeAsset?: (rel: string) => boolean;
+    assetTargets?: ReadonlyMap<string, string>;
     missing?: MissingArchiveAsset[];
   } = {},
 ): Promise<void> {
@@ -185,11 +185,10 @@ async function addDirectoryToZip(
         continue;
       }
       if (rel.startsWith('assets/')) {
-        if (opts.includeAsset && !opts.includeAsset(rel)) {
-          continue;
-        }
+        const target = opts.assetTargets ? opts.assetTargets.get(rel) : rel;
+        if (!target) continue;
         // Open each input only as JSZip consumes it, even with thousands of clips.
-        zipFolder.file(rel, Readable.from((async function* () {
+        zipFolder.file(target, Readable.from((async function* () {
           yield* createReadStream(full, { signal: opts.signal });
         })(), { objectMode: false }));
       } else if (opts.canvasFiles && (rel.endsWith('.canvas.json') || opts.canvasFiles.has(rel))) {
@@ -415,9 +414,10 @@ async function projectArchive(
       const index = storedAssetIndex(await store.readAssetIndex(project.rootDir));
       if (mode === 'lightweight') {
         mergedIndex = Object.fromEntries(
-          Object.entries(index).filter(([key, item]) =>
-            referencedPaths.has(key) || referencedPaths.has(item.relativePath),
-          ),
+          Object.entries(index)
+            .filter(([key, item]) => referencedPaths.has(key) || referencedPaths.has(item.relativePath))
+            .map(([key, item]) => [referencedPaths.get(key) ?? key,
+              { ...item, relativePath: referencedPaths.get(item.relativePath) ?? item.relativePath }]),
         );
       } else {
         mergedIndex = { ...index };
@@ -450,7 +450,7 @@ async function projectArchive(
   // The directory walk skips child symlinks but still needs a trusted root.
   await store.resolveAssetAbsolutePath(projectId, 'assets');
   await addDirectoryToZip(rootFolder, project.rootDir, 'assets', serialize, {
-    signal, includeAsset: mode === 'lightweight' ? (rel) => referencedPaths.has(rel) : undefined,
+    signal, assetTargets: mode === 'lightweight' ? referencedPaths : undefined,
   });
   await addHiddenInteractivePosterFiles(rootFolder, store, projectId, interactiveRecords, signal);
 
