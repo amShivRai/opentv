@@ -69,7 +69,8 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   // A legacy recovery marker on either stack can affect the other.
   const legacy = [...raw.past, ...future].some((item: CanvasHistorySnapshot) =>
     ((item.fields !== undefined && !recordedSplit(item)) || item.recoveryBase !== undefined) && !validComparison(item));
-  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined);
+  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined ||
+    (!base && !legacy && savedMemberCopies(raw, current, reference)));
   // On conflict, replay no deletion for a damaged group. Its latest members
   // may exist only in the remote document, outside the draft's node set.
   const fallback = base && !sameRevision ? base.groups : current.groups;
@@ -127,6 +128,28 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   // Without a base, a viewport difference cannot be attributed to this editor.
   const target = base ? current : { ...current, viewport: result.canvas.viewport };
   return { ...result, past: recoveryHistory(target, result.canvas), future: [] };
+}
+
+// A remote resize can reach the renderer after the last member copy was saved.
+// Keep the copy commands only when they lead exactly to disk and the draft
+// differs from that endpoint solely in group padding.
+function savedMemberCopies(
+  raw: { past: CanvasHistorySnapshot[]; future: CanvasHistorySnapshot[] },
+  saved: CanvasDocument, canvas: CanvasDocument,
+) {
+  if (!raw.past.at(-1)?.groupEdit?.copy || raw.future.length || !sameMetadata(saved, canvas)) return false;
+  // Draft encoding drops nested undefined properties from newly copied nodes.
+  const persisted: CanvasDocument = { ...saved, nodes: JSON.parse(JSON.stringify(saved.nodes)) };
+  const withoutPadding = (doc: CanvasDocument) => doc.groups?.map(({ padding, ...group }) => group);
+  if (!sameJson(withoutPadding(saved), withoutPadding(canvas)) ||
+      !sameGraph(persisted, { ...canvas, groups: saved.groups })) return false;
+  let endpoint = persisted;
+  for (const step of [...raw.past].reverse()) {
+    if (!step.groupEdit?.copy || step.fields || step.recoveryBase || step.gridSplit ||
+        !validGroupEdit(step) || !memberComparison(step, endpoint, true)) return false;
+    endpoint = { ...endpoint, nodes: step.nodes, edges: step.edges, groups: step.groups };
+  }
+  return true;
 }
 
 // No proven Undo chain returns undefined. Otherwise keep only the initial
