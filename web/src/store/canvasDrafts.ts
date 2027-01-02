@@ -138,7 +138,7 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   return { ...result, past: recoveryHistory(target, result.canvas), future: [] };
 }
 
-// Disk may contain the state before the copies or after the last one.
+// Disk may contain the state before a rename, before the copies or after the last one.
 // Verify every transition before treating a padding-only change as independent.
 function savedMemberCopies(
   raw: { past: CanvasHistorySnapshot[]; future: CanvasHistorySnapshot[] },
@@ -152,12 +152,23 @@ function savedMemberCopies(
   const written = { ...canvas, groups: last.groupEdit.groups };
   if (!sameJson(withoutPadding(written), withoutPadding(canvas))) return false;
   let endpoint: CanvasDocument = written;
+  const candidates: CanvasDocument[] = [written];
   for (const step of [...raw.past].reverse()) {
-    if (!step.groupEdit?.copy || step.fields || step.recoveryBase || step.gridSplit ||
-        !validGroupEdit(step) || !memberComparison(step, endpoint, true)) return false;
+    const edit = step.groupEdit;
+    if (!edit || step.fields || step.recoveryBase || step.gridSplit || !validGroupEdit(step)) return false;
+    if (edit.copy) {
+      if (!memberComparison(step, endpoint, true)) return false;
+    } else {
+      // A rename owns only the name. Verify both ends before walking past it.
+      if (edit.moved.length || !Array.isArray(step.groups) || !sameGraph({ ...step, groups: edit.groups }, endpoint)) return false;
+      if (!step.groups.some((group, i) => group?.name !== edit.groups[i]?.name)) return false;
+      const renamed = step.groups.map((group, i) => ({ ...group, name: edit.groups[i]?.name }));
+      if (!sameJson(renamed, edit.groups)) return false;
+      candidates.push(endpoint);
+    }
     endpoint = { ...endpoint, nodes: step.nodes, edges: step.edges, groups: step.groups };
   }
-  for (const candidate of [endpoint, written]) {
+  for (const candidate of [endpoint, ...candidates]) {
     if (!sameJson(withoutPadding(saved), withoutPadding(candidate)) ||
         !sameGraph(persisted, { ...candidate, groups: saved.groups })) continue;
     return reconcileWithConflicts(canvas, persisted, candidate).canvas;

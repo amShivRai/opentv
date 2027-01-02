@@ -109,28 +109,41 @@ test('Undo retires a linked duplicate without changing the timestamp, saving or 
   assert.deepEqual(graph(await reopen()), graph(disk));
 });
 
-for (const count of [1, 2, 5]) {
-  test(`Undo removes ${count} recovered member copies and preserves a saved resize after reopening`, async t => {
-    const { initial, write, restore, reopen, state } = await unversionedStore(t);
-    let canvas = initial;
-    const past = [];
-    for (let i = 0; i < count; i++) {
-      const id = 'copy-' + i;
-      const groups = canvas.groups!.map(g => ({ ...g, nodeIds: [...g.nodeIds, id] }));
-      past.push({ ...graph(canvas), groupEdit: { groups, moved: [], copy: true } });
-      canvas = { ...canvas, nodes: [...canvas.nodes, node(id, 2000 + 600 * i)], groups };
-    }
-    const resized = structuredClone(initial);
-    resized.groups![0].padding!.bottom = 350;
-    await write(resized);
-    await restore({ canvas, past, future: [] });
-    for (let i = count - 1; i >= 0; i--) {
-      state.undo();
-      const disk = await reopen();
-      assert.deepEqual(disk.nodes.map(n => n.id), past[i].nodes.map(n => n.id));
-      assert.equal(disk.groups![0].padding!.bottom, 350);
-    }
-  });
+for (const scenario of ['copies', 'unsaved rename', 'saved rename', 'resize in draft']) {
+  const renamed = scenario !== 'copies';
+  for (const count of renamed ? [1, 2, 4] : [1, 2, 5]) {
+    test(`Undo preserves a resize after reopening (${scenario}, copies: ${count})`, async t => {
+      const { initial, write, restore, reopen, state } = await unversionedStore(t);
+      let canvas = initial;
+      const past = [];
+      if (renamed) {
+        const groups = initial.groups!.map(g => ({ ...g, name: 'Renamed' }));
+        past.push({ ...graph(initial), groupEdit: { groups, moved: [] } });
+        canvas = { ...initial, groups };
+      }
+      const beforeCopies = canvas;
+      for (let i = 0; i < count; i++) {
+        const id = 'copy-' + i;
+        const groups = canvas.groups!.map(g => ({ ...g, nodeIds: [...g.nodeIds, id] }));
+        past.push({ ...graph(canvas), groupEdit: { groups, moved: [], copy: true } });
+        canvas = { ...canvas, nodes: [...canvas.nodes, node(id, 2000 + 600 * i)], groups };
+      }
+      const resizeInDraft = scenario === 'resize in draft';
+      const saved = scenario === 'saved rename' ? beforeCopies : initial;
+      const resized = structuredClone(resizeInDraft ? canvas : saved);
+      resized.groups![0].padding!.bottom = 350;
+      await write(resizeInDraft ? canvas : resized);
+      await restore({ canvas: resizeInDraft ? resized : canvas, past, future: [] });
+      for (const step of past.reverse()) {
+        state.undo();
+        const disk = await reopen();
+        assert.deepEqual(disk.nodes.map(n => n.id), step.nodes.map(n => n.id));
+        assert.equal(disk.groups![0].name, step.groups![0].name);
+        assert.deepEqual(disk.groups![0].nodeIds, step.groups![0].nodeIds);
+        assert.equal(disk.groups![0].padding!.bottom, 350);
+      }
+    });
+  }
 }
 
 for (const withBase of [true, false]) for (const action of ['lock', 'copy member', 'undo copy']) {
