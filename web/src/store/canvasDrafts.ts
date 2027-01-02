@@ -58,32 +58,57 @@ export function recoveryHistory(current: CanvasDocument, recoveryBase: CanvasDoc
 
 export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   const base = raw.base && repairGroups(raw.base);
+  const unknown = !raw.canvas.revision && !current.revision;
+  // Compare repaired groups. A malformed group alone cannot prove divergence.
+  const reference = base ?? (unknown ? repairGroups(raw.canvas, current.groups) : raw.canvas);
+  const diverged = unknown && (!sameGraph(current, reference) || !sameMetadata(current, reference));
+  const redoCount = diverged && !base ? ordinaryAdditions(raw, current, reference) : undefined;
+  // A discarded Redo cannot invalidate an independently verified addition chain.
+  const future = redoCount === undefined ? raw.future : raw.future.slice(0, redoCount);
+  // A corrupt comparison is no more informative than a missing one.
+  // A legacy recovery marker on either stack can affect the other.
+  const legacy = [...raw.past, ...future].some((item: CanvasHistorySnapshot) =>
+    ((item.fields !== undefined && !recordedSplit(item)) || item.recoveryBase !== undefined) && !validComparison(item));
+  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined);
   // On conflict, replay no deletion for a damaged group. Its latest members
   // may exist only in the remote document, outside the draft's node set.
-  const fallback = base && raw.canvas.revision !== current.revision ? base.groups : current.groups;
-  const canvas = repairGroups(raw.canvas, fallback);
+  const fallback = base && !sameRevision ? base.groups : current.groups;
+  let canvas = repairGroups(raw.canvas, fallback);
+  // Capture the same viewport in the recovered document and its Undo comparison.
+  // A pan does not change the revision.
+  const before = base?.viewport;
+  const local = canvas.viewport;
+  if (sameRevision && base && before?.x === local?.x && before?.y === local?.y && before?.zoom === local?.zoom) {
+    canvas = { ...canvas, viewport: current.viewport };
+  }
   function repairHistory(items: CanvasHistorySnapshot[], undo: boolean) {
     if (!items.every(validGroupEdit)) return [];
-    const legacy = items.some(item => item.fields && item.recoveryBase === undefined);
     const repaired: CanvasHistorySnapshot[] = [];
-    // Walk outwards from the draft. Only the immediate neighbour describes
-    // the other end of a step. Ordinary snapshots omit canvas-level fields.
-    let previous: CanvasHistorySnapshot = { ...canvas, fields: recoveryFields(canvas) };
     for (const entry of undo ? [...items].reverse() : items) {
+      if (entry.gridSplit !== undefined && !recordedSplit(entry)) break;
       const item = repairGroups(entry, current.groups);
       if (item.fields !== undefined && (typeof item.fields?.name !== 'string' || item.groupEdit)) break;
       const recorded = item.recoveryBase;
       if (recorded !== undefined) {
-        if (!validGraph(recorded)) break;
-        const fields = 'name' in recorded ? recorded : recorded.fields;
-        if (item.fields && typeof fields?.name !== 'string') break;
+        if (!validComparison(item)) break;
         // Inheriting later groups here would make Undo treat them as deletions.
         repaired.push({ ...item, recoveryBase: repairGroups(recorded) });
-      } else if (legacy && !item.groupEdit) {
-        if (item.fields && !previous.fields) break;
-        repaired.push({ ...item, recoveryBase: historyState(previous) });
+      } else if (legacy && (!item.groupEdit || item.groupEdit.copy) && !item.gridSplit) {
+        // Two neighbouring snapshots can include an intervening remote save.
+        // Only the pending write has a saved endpoint to compare against.
+        if (repaired.length || !sameRevision || !sameGraph(current, entry)) break;
+        if (item.fields && !sameMetadata(current, item.fields)) break;
+        if (!item.fields && !item.groupEdit && sameGraph(current, canvas)) break;
+        if (item.groupEdit && !sameGraph(canvas, raw.canvas)) break;
+        const comparison = item.groupEdit ? memberComparison(item, canvas, undo) :
+          { ...historyState(canvas), fields: item.fields && recoveryFields(canvas) };
+        if (!comparison) break;
+        // The revision does not include viewport changes from another editor.
+        const target = item.fields
+          ? { ...item, fields: { ...recoveryFields(current), viewport: canvas.viewport } }
+          : item;
+        repaired.push({ ...target, recoveryBase: comparison });
       } else repaired.push(item);
-      previous = item;
     }
     return undo ? repaired.reverse() : repaired;
   }
@@ -92,22 +117,93 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
     canvas,
     base,
     past: repairHistory(raw.past, true),
-    future: repairHistory(raw.future, false),
+    future: repairHistory(future, false),
   };
-  if (draft.canvas.revision === current.revision) {
-    // The revision omits viewport changes saved by other editors.
-    const before = draft.base?.viewport;
-    const local = draft.canvas.viewport;
-    if (draft.base && before?.x === local?.x && before?.y === local?.y && before?.zoom === local?.zoom) {
-      return { ...draft, canvas: { ...draft.canvas, viewport: current.viewport } };
-    }
-    return draft;
-  }
+  if (sameRevision) return draft;
   // A background job may have added outputs since the crash. Avoid replaying
   // old undo entries across revisions. Undo only the changes made by recovery.
   const result = draft.base ? reconcileWithConflicts(draft.canvas, current, draft.base) :
     { canvas: { ...draft.canvas, revision: current.revision } };
-  return { ...result, past: recoveryHistory(current, result.canvas), future: [] };
+  // Without a base, a viewport difference cannot be attributed to this editor.
+  const target = base ? current : { ...current, viewport: result.canvas.viewport };
+  return { ...result, past: recoveryHistory(target, result.canvas), future: [] };
+}
+
+// No proven Undo chain returns undefined. Otherwise keep only the initial
+// Redo entries that extend it. A later ambiguous edit cannot invalidate Undo.
+function ordinaryAdditions(raw: CanvasDraft, saved: CanvasDocument, canvas: CanvasDocument) {
+  if (!raw.past.length || !sameMetadata(saved, canvas) || !sameGraph(saved, raw.past[0])) return undefined;
+  const seen = new Set(saved.nodes.map(n => n.id));
+  if (seen.size !== saved.nodes.length) return undefined;
+  let previous: CanvasHistorySnapshot | undefined;
+  function extendsChain(step: CanvasHistorySnapshot) {
+    if (step.fields !== undefined || step.recoveryBase !== undefined ||
+      step.groupEdit !== undefined || step.gridSplit !== undefined) return false;
+    if (previous) {
+      if (step.nodes.length <= previous.nodes.length ||
+        !sameGraph(previous, { ...step, nodes: step.nodes.slice(0, previous.nodes.length) })) return false;
+      for (const n of step.nodes.slice(previous.nodes.length)) {
+        if (seen.has(n.id)) return false;
+        seen.add(n.id);
+      }
+    }
+    previous = step;
+    return true;
+  }
+  if (!raw.past.every(extendsChain) || !extendsChain(canvas)) return undefined;
+  let count = 0;
+  for (const step of raw.future) {
+    if (!extendsChain(step)) break;
+    count++;
+  }
+  return count;
+}
+
+function sameGraph(saved: CanvasHistorySnapshot, entry: CanvasHistorySnapshot) {
+  return sameJson(saved.nodes, entry.nodes) && sameJson(saved.edges, entry.edges) &&
+    sameJson(saved.groups ?? [], entry.groups ?? []);
+}
+
+function sameMetadata(saved: CanvasDocument, fields: Pick<CanvasDocument, 'name' | 'consistencyLock'>) {
+  return saved.name === fields.name && sameJson(saved.consistencyLock, fields.consistencyLock);
+}
+
+function validComparison({ recoveryBase: base, fields, groupEdit }: CanvasHistorySnapshot) {
+  if (!base || !validGraph(base) || (groupEdit?.copy && 'name' in base)) return false;
+  if (fields === undefined) return true;
+  return !groupEdit && typeof fields?.name === 'string' &&
+    typeof ('name' in base ? base.name : base.fields?.name) === 'string';
+}
+
+function recordedSplit({ gridSplit }: CanvasHistorySnapshot) {
+  return gridSplit && (gridSplit.action === 'restore' || gridSplit.action === 'remove') &&
+    Array.isArray(gridSplit.ids) && gridSplit.ids.length > 0 && gridSplit.ids.every(id => typeof id === 'string');
+}
+
+// Accept one recorded membership change at the saved endpoint. A later
+// deletion can mimic the same change, so never infer it from a newer graph.
+function memberComparison(entry: CanvasHistorySnapshot, canvas: CanvasDocument, undo: boolean) {
+  const before = undo ? entry : canvas;
+  const after = undo ? canvas : entry;
+  if (after.nodes.length !== before.nodes.length + 1) return;
+  const ids = new Set(before.nodes.map(n => n.id));
+  const added = after.nodes.filter(n => !ids.has(n.id));
+  if (added.length !== 1 || ids.size !== before.nodes.length ||
+      new Set(after.nodes.map(n => n.id)).size !== after.nodes.length) return;
+  const written = entry.groupEdit!.groups;
+  const prior = undo ? entry.groups : written;
+  const next = undo ? written : entry.groups;
+  if (!prior || !next || prior.length !== next.length) return;
+  let changes = 0;
+  for (const [i, group] of next.entries()) {
+    const rest = group.nodeIds.filter(id => id !== added[0].id);
+    if (prior[i].id !== group.id || !sameJson(rest, prior[i].nodeIds)) return;
+    changes += group.nodeIds.length - rest.length;
+  }
+  if (changes !== 1) return;
+  if (!sameJson(after.nodes.filter(n => ids.has(n.id)), before.nodes) ||
+      !sameJson(entry.edges, canvas.edges) || !sameJson(written, canvas.groups ?? [])) return;
+  return historyState(canvas);
 }
 
 // Only an explicit empty array means "ungroup all". Wait for the disk snapshot

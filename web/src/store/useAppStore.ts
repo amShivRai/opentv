@@ -749,7 +749,7 @@ export function confirmCanvasLeave() {
 export interface AppState extends ConfirmationState {
   canvasSaves: ReturnType<typeof createCanvasSaves>;
   confirmCanvasLeave: () => Promise<boolean>;
-  restoreCanvasDraft: (key: DraftKey, draft: CanvasDraft, expected: CanvasDocument, confirmGroupConflict?: () => boolean) => boolean;
+  restoreCanvasDraft: (key: DraftKey, draft: CanvasDraft, expected: CanvasDocument, confirmConflict?: (removesCards: boolean) => boolean) => boolean;
   uiEvents: EventTarget;
   preferences: Preferences;
   startupHomePrompt: StartupHomePrompt;

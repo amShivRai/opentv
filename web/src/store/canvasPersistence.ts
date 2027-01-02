@@ -78,7 +78,7 @@ export function canvasPersistence({
   }
 
   return {
-    restoreCanvasDraft: (draftKey, draft, expected, confirmGroupConflict) => {
+    restoreCanvasDraft: (draftKey, draft, expected, confirmConflict) => {
       if (mounted) return false;
       const state = get();
       const key = canvasKey(expected.projectId, expected.id);
@@ -88,7 +88,10 @@ export function canvasPersistence({
           deletingCanvases.has(key) || !draftMatches(draftKey, scope, root, expected) ||
           !draftMatches(draftKey, scope, root, draft.canvas)) return false;
       const recovered = recoverDraft(draft, expected);
-      if ('groupConflict' in recovered && recovered.groupConflict && !confirmGroupConflict?.()) return false;
+      const retained = new Set(recovered.canvas.nodes.map(node => node.id));
+      const removesCards = expected.nodes.some(node => !retained.has(node.id));
+      const groupConflict = 'groupConflict' in recovered && recovered.groupConflict;
+      if ((removesCards || groupConflict) && !confirmConflict?.(removesCards)) return false;
       const { canvas, past, future } = recovered;
       rememberCanvasBase(expected, canvas);
       set({

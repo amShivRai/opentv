@@ -83,8 +83,8 @@ export function CanvasDraftRecovery() {
       if (discard) await discardOrphan(key);
       else if (current) {
         let cancelled = false;
-        const claimed = await claimDraft(key, latest => restore(key, latest, current, () => {
-          cancelled = !window.confirm(copy.restoreGroupConflict);
+        const claimed = await claimDraft(key, latest => restore(key, latest, current, removesCards => {
+          cancelled = !window.confirm(removesCards ? copy.restoreMissingCards : copy.restoreGroupConflict);
           return !cancelled;
         }));
         if (cancelled) return;
