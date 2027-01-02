@@ -1,6 +1,7 @@
 import { defaultPadding, normalizeGroups } from '../../../shared/canvas-groups.ts';
 import type { CanvasDocument, CanvasEdge, CanvasGroup, CanvasNode } from '@shared/types';
 import { markGridSplit, restoreGridSplit } from './gridSplitEdit';
+import type { AppState } from './useAppStore';
 
 export interface CanvasHistorySnapshot {
   recoveryBase?: Pick<CanvasHistorySnapshot, 'nodes' | 'edges' | 'groups' | 'fields'> | CanvasDocument;
@@ -14,6 +15,30 @@ export interface CanvasHistorySnapshot {
 
 export function recoveryFields({ name, viewport, consistencyLock }: Pick<CanvasDocument, 'name' | 'viewport' | 'consistencyLock'>) {
   return { name, viewport, consistencyLock };
+}
+
+export function stepCanvasHistory(state: AppState, key: string, current: CanvasDocument, undo: boolean) {
+  const past = state.historyPast[key] ?? [];
+  const future = state.historyFuture[key] ?? [];
+  const snapshot = undo ? past.at(-1) : future[0];
+  if (!snapshot) return;
+  const { edit, inverse } = snapshot.recoveryBase
+    ? state.reconcileRecovery!(current, snapshot)
+    : historyEdit(current, snapshot);
+  // If a later edit owns the copied card, retire the command without
+  // changing the canvas, rebasing other steps or offering its inverse.
+  let nextPast = undo ? past.slice(0, -1) : past;
+  let nextFuture = undo ? future : future.slice(1);
+  if (edit !== current) {
+    nextPast = undo ? remainingHistory(current, snapshot, nextPast) : [...past, inverse].slice(-50);
+    nextFuture = undo ? [inverse, ...future].slice(0, 50) : remainingHistory(current, snapshot, nextFuture);
+  }
+  const history = {
+    historyPast: { ...state.historyPast, [key]: nextPast },
+    historyFuture: { ...state.historyFuture, [key]: nextFuture },
+    canUndo: nextPast.length > 0, canRedo: nextFuture.length > 0,
+  };
+  return { edit, history };
 }
 
 export function historyEdit(current: CanvasDocument, snapshot: CanvasHistorySnapshot) {
@@ -55,7 +80,7 @@ function samePadding(a: CanvasGroup['padding'], b: CanvasGroup['padding']) {
 
 // Put back each margin that nobody has changed since this command ran,
 // falling back to defaultPadding when a group had no explicit padding.
-function restorePadding(before: CanvasGroup['padding'], written: CanvasGroup['padding'], live: CanvasGroup['padding']) {
+export function restorePadding(before: CanvasGroup['padding'], written: CanvasGroup['padding'], live: CanvasGroup['padding']) {
   const prev = before ?? defaultPadding;
   const base = written ?? defaultPadding;
   const saved = live ?? defaultPadding;

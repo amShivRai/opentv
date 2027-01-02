@@ -7,6 +7,7 @@ import { api } from '../../api/client';
 import { PortalContainer } from '../../productRoot';
 import { buildWorkspacePath } from '../../router/paths';
 import { availableDrafts, claimDraft, draftAlreadySaved, draftMatches, draftScope, readDraft, discardOrphan, type CanvasDraft, type DraftKey } from '../../store/canvasDrafts';
+import { loadDraftRecovery } from '../../store/canvasPersistence';
 import { useAppStore } from '../../store/useAppStore';
 import { useI18n } from '../../store/useI18n';
 
@@ -82,6 +83,7 @@ export function CanvasDraftRecovery() {
       }
       if (discard) await discardOrphan(key);
       else if (current) {
+        await loadDraftRecovery();
         let cancelled = false;
         const claimed = await claimDraft(key, latest => restore(key, latest, current, removesCards => {
           cancelled = !window.confirm(removesCards ? copy.restoreMissingCards : copy.restoreGroupConflict);

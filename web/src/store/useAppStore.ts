@@ -29,7 +29,7 @@ import { canvasPersistence, matchesSavedCanvas } from './canvasPersistence';
 import type { CanvasDraft, DraftKey } from './canvasDrafts';
 import { watchCanvasCache, withoutCanvases } from './canvasCache';
 import { canvasUpdate, nodeSelectionChange, rememberCanvasBase } from './canvasBase';
-import { groupHistory, historyEdit, remainingHistory, type CanvasHistorySnapshot } from './canvasHistory';
+import { groupHistory, stepCanvasHistory, type CanvasHistorySnapshot } from './canvasHistory';
 import type { replayHistory } from './reconcileCanvas';
 import { canvasSaves as standaloneSaves, createCanvasSaves } from './canvasSaves';
 import {
@@ -1290,36 +1290,12 @@ function createAppStore(
     const current = state.getActiveCanvas();
     if (!current) return;
     const key = canvasKey(current.projectId, current.id);
-    const past = state.historyPast[key] ?? [];
-    const future = state.historyFuture[key] ?? [];
-    const snapshot = undo ? past.at(-1) : future[0];
-    if (!snapshot) return;
-
-    const { edit: restored, inverse } = snapshot.recoveryBase
-      ? state.reconcileRecovery!(current, snapshot)
-      : historyEdit(current, snapshot);
-    // Replay returns the live object when a later edit owns the copied card.
-    // Retire only that command without mutating the canvas or creating a Redo.
-    if (restored === current) {
-      const nextPast = undo ? past.slice(0, -1) : past;
-      const nextFuture = undo ? future : future.slice(1);
-      store.setState({
-        historyPast: { ...state.historyPast, [key]: nextPast },
-        historyFuture: { ...state.historyFuture, [key]: nextFuture },
-        canUndo: nextPast.length > 0, canRedo: nextFuture.length > 0,
-      });
-      return;
-    }
-    restored.updatedAt = new Date().toISOString();
-    const nextPast = undo ? remainingHistory(current, snapshot, past.slice(0, -1)) : [...past, inverse].slice(-50);
-    const nextFuture = undo ? [inverse, ...future].slice(0, 50) : remainingHistory(current, snapshot, future.slice(1));
-    store.setState({
-      ...canvasUpdate(state, key, restored),
-      historyPast: { ...state.historyPast, [key]: nextPast },
-      historyFuture: { ...state.historyFuture, [key]: nextFuture },
-      canUndo: nextPast.length > 0, canRedo: nextFuture.length > 0,
-      selectedEdgeIds: [],
-    });
+    const step = stepCanvasHistory(state, key, current, undo);
+    if (!step) return;
+    const { edit, history } = step;
+    if (edit === current) return store.setState(history);
+    edit.updatedAt = new Date().toISOString();
+    store.setState({ ...canvasUpdate(state, key, edit), ...history, selectedEdgeIds: [] });
     void state.saveCanvas(current.projectId, current.id, false, true);
   }
 

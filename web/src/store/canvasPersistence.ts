@@ -2,13 +2,20 @@ import type { StoreApi } from 'zustand';
 import type { CanvasDocument } from '@shared/types';
 import { api } from '../api/client';
 import type { AppState } from './useAppStore';
-import { captureDraft, draftMatches, draftScope, draftWriter, recoverDraft, type DraftKey } from './canvasDrafts';
+import { captureDraft, draftMatches, draftScope, draftWriter, type DraftKey } from './canvasDrafts';
 import { canvasBase, canvasUpdate, originals, rememberCanvasBase } from './canvasBase';
 import type { UnconfirmedWrite } from './writeCanvas';
 import { replayHistory } from './reconcileCanvas';
 
 declare const __OPENTV_MOUNTED__: boolean;
 const mounted = typeof __OPENTV_MOUNTED__ !== 'undefined' && __OPENTV_MOUNTED__;
+
+// Keep legacy repair off the startup path. Load before claiming a draft
+// because its IndexedDB transaction must apply the recovery synchronously.
+let recoverDraft: typeof import('./canvasRecovery').recoverDraft | undefined;
+export async function loadDraftRecovery() {
+  recoverDraft = (await import('./canvasRecovery')).recoverDraft;
+}
 
 interface Context {
   get: StoreApi<AppState>['getState'];
@@ -38,7 +45,7 @@ export function matchesSavedCanvas(
 
 export function canvasPersistence({
   get, set, signal, canvasSaves, clientSaveId, deletingCanvases, acknowledged, hosted, canvasKey,
-}: Context): Pick<AppState, 'saveCanvas' | 'saveActiveCanvas' | 'restoreCanvasDraft'> {
+}: Context): Pick<AppState, 'saveCanvas' | 'saveActiveCanvas' | 'restoreCanvasDraft' | 'reconcileRecovery'> {
   const queued = new Map<string, CanvasDocument>();
   // A later edit may replace the queued snapshot before Undo/Redo reaches disk.
   const historyRestores = new Map<string, CanvasDocument>();
@@ -78,8 +85,11 @@ export function canvasPersistence({
   }
 
   return {
+    // Standalone can open recovered history directly. Mounted builds load
+    // reconciliation only if a save encounters a revision conflict.
+    reconcileRecovery: mounted ? undefined : replayHistory,
     restoreCanvasDraft: (draftKey, draft, expected, confirmConflict) => {
-      if (mounted) return false;
+      if (mounted || !recoverDraft) return false;
       const state = get();
       const key = canvasKey(expected.projectId, expected.id);
       const scope = draftScope(state.accountStatus);
@@ -96,7 +106,6 @@ export function canvasPersistence({
       rememberCanvasBase(expected, canvas);
       set({
         canvases: { ...state.canvases, [key]: canvas },
-        reconcileRecovery: replayHistory,
         historyPast: { ...state.historyPast, [key]: past },
         historyFuture: { ...state.historyFuture, [key]: future },
         canUndo: past.length > 0, canRedo: future.length > 0,
