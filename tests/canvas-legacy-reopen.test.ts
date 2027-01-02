@@ -109,36 +109,79 @@ test('Undo retires a linked duplicate without changing the timestamp, saving or 
   assert.deepEqual(graph(await reopen()), graph(disk));
 });
 
-for (const scenario of ['copies', 'unsaved rename', 'saved rename', 'resize in draft']) {
-  const renamed = scenario !== 'copies';
-  for (const count of renamed ? [1, 2, 4] : [1, 2, 5]) {
+const copyCases = {
+  'copies': [1, 2, 5],
+  'unsaved rename': [1, 2, 4],
+  'saved rename': [1, 2, 4],
+  'resize in draft': [1, 2, 4],
+  'color then rename': [2],
+  'resize then rename': [2],
+  'pending Redo': [1, 2, 4],
+  'save after first copy': [4],
+  'null group': [1, 2, 4],
+};
+for (const [scenario, counts] of Object.entries(copyCases)) {
+  for (const count of counts) {
     test(`Undo preserves a resize after reopening (${scenario}, copies: ${count})`, async t => {
       const { initial, write, restore, reopen, state } = await unversionedStore(t);
       let canvas = initial;
       const past = [];
-      if (renamed) {
-        const groups = initial.groups!.map(g => ({ ...g, name: 'Renamed' }));
-        past.push({ ...graph(initial), groupEdit: { groups, moved: [] } });
-        canvas = { ...initial, groups };
+      function changeGroups(groups: NonNullable<CanvasDocument['groups']>) {
+        past.push({ ...graph(canvas), groupEdit: { groups, moved: [] } });
+        canvas = { ...canvas, groups };
+      }
+      if (scenario === 'color then rename') changeGroups(canvas.groups!.map(g => ({ ...g, color: '#445566' })));
+      if (scenario === 'resize then rename') {
+        changeGroups(canvas.groups!.map(g => ({ ...g, padding: { ...g.padding!, right: 1800 } })));
+      }
+      if (scenario.includes('rename') || scenario === 'resize in draft') {
+        changeGroups(canvas.groups!.map(g => ({ ...g, name: 'Renamed' })));
       }
       const beforeCopies = canvas;
+      let saved = scenario === 'saved rename' ? beforeCopies : initial;
       for (let i = 0; i < count; i++) {
         const id = 'copy-' + i;
         const groups = canvas.groups!.map(g => ({ ...g, nodeIds: [...g.nodeIds, id] }));
         past.push({ ...graph(canvas), groupEdit: { groups, moved: [], copy: true } });
         canvas = { ...canvas, nodes: [...canvas.nodes, node(id, 2000 + 600 * i)], groups };
+        if (scenario === 'save after first copy' && i === 0) saved = canvas;
       }
-      const resizeInDraft = scenario === 'resize in draft';
-      const saved = scenario === 'saved rename' ? beforeCopies : initial;
+      const resizeInDraft = ['resize in draft', 'color then rename', 'resize then rename', 'pending Redo', 'null group'].includes(scenario);
       const resized = structuredClone(resizeInDraft ? canvas : saved);
       resized.groups![0].padding!.bottom = 350;
       await write(resizeInDraft ? canvas : resized);
-      await restore({ canvas: resizeInDraft ? resized : canvas, past, future: [] });
+      const future = scenario === 'pending Redo'
+        ? [{ ...graph(canvas), nodes: [...canvas.nodes, node('pending', 6000)] }] : [];
+      if (scenario === 'null group') {
+        const damaged = past.map(step => ({ ...step, groups: [null] }));
+        const disk = await restore({ canvas: resized, past: damaged, future });
+        assert.deepEqual(graph(disk), graph(resized));
+        return;
+      }
+      const restored = await restore({ canvas: resizeInDraft ? resized : canvas, past, future });
+      assert.equal(restored.groups![0].padding!.bottom, 350);
+      assert.equal(restored.nodes.length, initial.nodes.length + count);
+      if (scenario === 'pending Redo') {
+        state.undo();
+        const undone = await reopen();
+        assert.equal(undone.nodes.length, restored.nodes.length - 1);
+        assert.equal(undone.groups![0].padding!.bottom, 350);
+        state.redo();
+        assert.deepEqual(graph(await reopen()), graph(restored));
+        state.redo();
+        const redone = await reopen();
+        assert.ok(redone.nodes.some(n => n.id === 'pending'));
+        assert.equal(redone.groups![0].padding!.bottom, 350);
+        state.undo();
+        assert.deepEqual(graph(await reopen()), graph(restored));
+      }
       for (const step of past.reverse()) {
         state.undo();
         const disk = await reopen();
         assert.deepEqual(disk.nodes.map(n => n.id), step.nodes.map(n => n.id));
         assert.equal(disk.groups![0].name, step.groups![0].name);
+        assert.equal(disk.groups![0].color, step.groups![0].color);
+        assert.equal(disk.groups![0].padding!.right, step.groups![0].padding!.right);
         assert.deepEqual(disk.groups![0].nodeIds, step.groups![0].nodeIds);
         assert.equal(disk.groups![0].padding!.bottom, 350);
       }

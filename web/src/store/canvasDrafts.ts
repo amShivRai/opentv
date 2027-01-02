@@ -62,20 +62,22 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   // Compare repaired groups. A malformed group alone cannot prove divergence.
   const reference = base ?? (unknown ? repairGroups(raw.canvas, current.groups) : raw.canvas);
   const diverged = unknown && (!sameGraph(current, reference) || !sameMetadata(current, reference));
-  const redoCount = diverged && !base ? ordinaryAdditions(raw, current, reference) : undefined;
+  // A pending Redo is not evidence about the copy commands on the Undo stack.
+  const copies = diverged && !base ? savedMemberCopies(raw.past, current, reference) : undefined;
+  const redoCount = copies ? additionPrefix(copies.written, raw.future) :
+    diverged && !base ? ordinaryAdditions(raw, current, reference) : undefined;
   // A discarded Redo cannot invalidate an independently verified addition chain.
   const future = redoCount === undefined ? raw.future : raw.future.slice(0, redoCount);
   // A corrupt comparison is no more informative than a missing one.
   // A legacy recovery marker on either stack can affect the other.
-  const legacy = [...raw.past, ...future].some((item: CanvasHistorySnapshot) =>
+  const past = copies?.past ?? raw.past;
+  const legacy = [...past, ...future].some((item: CanvasHistorySnapshot) =>
     ((item.fields !== undefined && !recordedSplit(item)) || item.recoveryBase !== undefined) && !validComparison(item));
-  const copies = diverged && !base && !legacy && savedMemberCopies(raw, current, reference);
-  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined || !!copies);
+  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined);
   // On conflict, replay no deletion for a damaged group. Its latest members
   // may exist only in the remote document, outside the draft's node set.
   const fallback = base && !sameRevision ? base.groups : current.groups;
-  let canvas = repairGroups(raw.canvas, fallback);
-  if (copies) canvas = copies;
+  let canvas = copies?.canvas ?? repairGroups(raw.canvas, fallback);
   // Capture the same viewport in the recovered document and its Undo comparison.
   // A pan does not change the revision.
   const before = base?.viewport;
@@ -118,14 +120,14 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
     ...raw,
     canvas,
     base,
-    past: repairHistory(raw.past, true),
+    past: repairHistory(past, true),
     future: repairHistory(future, false),
   };
   if (redoCount !== undefined) {
     // Each proven addition starts at its own predecessor, even after a later
     // ambiguous entry was dropped. Replaying a full snapshot loses newer edits.
     draft.future = draft.future.map((entry, i, stack) => ({
-      ...entry, recoveryBase: historyState(i ? stack[i - 1] : canvas),
+      ...entry, recoveryBase: historyState(i ? stack[i - 1] : copies?.written ?? canvas),
     }));
   }
   if (sameRevision) return draft;
@@ -138,72 +140,75 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   return { ...result, past: recoveryHistory(target, result.canvas), future: [] };
 }
 
-// Disk may contain the state before a rename, before the copies or after the last one.
-// Verify every transition before treating a padding-only change as independent.
+// Any boundary between commands can be the last save. Walk back only as far
+// as the recorded edits prove, keeping the verified suffix at an unrelated edit.
 function savedMemberCopies(
-  raw: { past: CanvasHistorySnapshot[]; future: CanvasHistorySnapshot[] },
+  past: CanvasHistorySnapshot[],
   saved: CanvasDocument, canvas: CanvasDocument,
 ) {
-  const last = raw.past.at(-1);
-  if (!last?.groupEdit?.copy || raw.future.length || !sameMetadata(saved, canvas) || !validGroupEdit(last)) return false;
+  const last = past.at(-1);
+  if (!last?.groupEdit?.copy || !sameMetadata(saved, canvas) || !validGroupEdit(last)) return;
   // Draft encoding drops nested undefined properties from newly copied nodes.
   const persisted: CanvasDocument = { ...saved, nodes: JSON.parse(JSON.stringify(saved.nodes)) };
   const withoutPadding = (doc: CanvasDocument) => doc.groups?.map(({ padding, ...group }) => group);
   const written = { ...canvas, groups: last.groupEdit.groups };
-  if (!sameJson(withoutPadding(written), withoutPadding(canvas))) return false;
+  if (!sameJson(withoutPadding(written), withoutPadding(canvas))) return;
   let endpoint: CanvasDocument = written;
   const candidates: CanvasDocument[] = [written];
-  for (const step of [...raw.past].reverse()) {
+  for (const step of [...past].reverse()) {
     const edit = step.groupEdit;
-    if (!edit || step.fields || step.recoveryBase || step.gridSplit || !validGroupEdit(step)) return false;
+    if (!edit || step.fields || step.recoveryBase || step.gridSplit || !validGroupEdit(step)) break;
+    if (!Array.isArray(step.groups) || step.groups.some(g => !g || !Array.isArray(g.nodeIds))) break;
     if (edit.copy) {
-      if (!memberComparison(step, endpoint, true)) return false;
+      if (!memberComparison(step, endpoint, true)) break;
     } else {
-      // A rename owns only the name. Verify both ends before walking past it.
-      if (edit.moved.length || !Array.isArray(step.groups) || !sameGraph({ ...step, groups: edit.groups }, endpoint)) return false;
-      if (!step.groups.some((group, i) => group?.name !== edit.groups[i]?.name)) return false;
-      const renamed = step.groups.map((group, i) => ({ ...group, name: edit.groups[i]?.name }));
-      if (!sameJson(renamed, edit.groups)) return false;
-      candidates.push(endpoint);
+      // Renames, colors and frame resizes leave the graph and membership intact.
+      if (edit.moved.length || !sameGraph({ ...step, groups: edit.groups }, endpoint)) break;
+      const membership = (groups: typeof edit.groups) => groups.map(({ id, nodeIds }) => ({ id, nodeIds }));
+      if (!sameJson(membership(step.groups), membership(edit.groups))) break;
     }
     endpoint = { ...endpoint, nodes: step.nodes, edges: step.edges, groups: step.groups };
+    candidates.push(endpoint);
   }
-  for (const candidate of [endpoint, ...candidates]) {
+  const verified = candidates.length - 1;
+  if (!verified) return;
+  for (const candidate of candidates) {
     if (!sameJson(withoutPadding(saved), withoutPadding(candidate)) ||
         !sameGraph(persisted, { ...candidate, groups: saved.groups })) continue;
-    return reconcileWithConflicts(canvas, persisted, candidate).canvas;
+    return { canvas: reconcileWithConflicts(canvas, persisted, candidate).canvas, written, past: past.slice(-verified) };
   }
-  return false;
+}
+
+function additionPrefix(start: CanvasHistorySnapshot, steps: CanvasHistorySnapshot[]) {
+  let previous: CanvasHistorySnapshot = start;
+  const seen = new Set(start.nodes.map(n => n.id));
+  let count = 0;
+  for (const step of steps) {
+    if (!ordinarySnapshot(step) || step.nodes.length <= previous.nodes.length ||
+        !sameGraph(previous, { ...step, nodes: step.nodes.slice(0, previous.nodes.length) })) break;
+    for (const n of step.nodes.slice(previous.nodes.length)) {
+      if (seen.has(n.id)) return count;
+      seen.add(n.id);
+    }
+    previous = step;
+    count++;
+  }
+  return count;
+}
+
+function ordinarySnapshot(step: CanvasHistorySnapshot) {
+  return step.fields === undefined && step.recoveryBase === undefined &&
+    step.groupEdit === undefined && step.gridSplit === undefined;
 }
 
 // No proven Undo chain returns undefined. Otherwise keep only the initial
 // Redo entries that extend it. A later ambiguous edit cannot invalidate Undo.
 function ordinaryAdditions(raw: CanvasDraft, saved: CanvasDocument, canvas: CanvasDocument) {
   if (!raw.past.length || !sameMetadata(saved, canvas) || !sameGraph(saved, raw.past[0])) return undefined;
-  const seen = new Set(saved.nodes.map(n => n.id));
-  if (seen.size !== saved.nodes.length) return undefined;
-  let previous: CanvasHistorySnapshot | undefined;
-  function extendsChain(step: CanvasHistorySnapshot) {
-    if (step.fields !== undefined || step.recoveryBase !== undefined ||
-      step.groupEdit !== undefined || step.gridSplit !== undefined) return false;
-    if (previous) {
-      if (step.nodes.length <= previous.nodes.length ||
-        !sameGraph(previous, { ...step, nodes: step.nodes.slice(0, previous.nodes.length) })) return false;
-      for (const n of step.nodes.slice(previous.nodes.length)) {
-        if (seen.has(n.id)) return false;
-        seen.add(n.id);
-      }
-    }
-    previous = step;
-    return true;
-  }
-  if (!raw.past.every(extendsChain) || !extendsChain(canvas)) return undefined;
-  let count = 0;
-  for (const step of raw.future) {
-    if (!extendsChain(step)) break;
-    count++;
-  }
-  return count;
+  if (!ordinarySnapshot(raw.past[0]) || new Set(saved.nodes.map(n => n.id)).size !== saved.nodes.length) return;
+  const undo = [...raw.past.slice(1), canvas];
+  const count = additionPrefix(saved, [...undo, ...raw.future]);
+  return count < undo.length ? undefined : count - undo.length;
 }
 
 function sameGraph(saved: CanvasHistorySnapshot, entry: CanvasHistorySnapshot) {
