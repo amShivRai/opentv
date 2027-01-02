@@ -6,8 +6,132 @@ import { join } from 'node:path';
 import { ProjectStore } from '../server/projects/store.ts';
 import { decodeDraft, type DraftKey } from '../shared/canvas-drafts.ts';
 import { loadCanvasStore } from './helpers/canvas-store.ts';
+import type { CanvasDocument } from '../shared/types.ts';
+import type { TestContext } from 'node:test';
 
 const node = (id: string, x = 0, y = 0): any => ({ id, type: 'image', position: { x, y }, data: { nodeType: 'image', label: id, status: 'idle' } });
+
+async function unversionedStore(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'legacy-replay-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new ProjectStore(root);
+  const { project, canvas } = await store.createProject({
+    name: 'Scene', initialNodes: [node('a'), node('b', 600), node('deleted', 1600)],
+    initialGroups: [{ id: 'g', name: 'Frame', color: '#112233', nodeIds: ['a', 'b'],
+      padding: { left: 80, top: 90, right: 1200, bottom: 50 } }],
+  });
+  const { useAppStore, api, canvasSaves } = await loadCanvasStore(t);
+  const key: DraftKey = ['local', project.rootDir, project.id, canvas.id, 'writer'];
+  const read = () => new ProjectStore(root).getCanvas(project.id, canvas.id);
+  const write = ({ name, nodes, edges, groups }: CanvasDocument) =>
+    store.updateCanvas(project.id, canvas.id, { name, nodes, edges, groups });
+  let saves = 0;
+  api.getCanvas = read;
+  api.saveCanvas = async (_: string, doc: CanvasDocument) => { saves++; return write(doc); };
+  api.updateProject = async () => {};
+  const state = useAppStore.getState();
+  const flush = async () => assert.ok(await canvasSaves.flushAll());
+  async function reopen() {
+    await flush();
+    assert.ok((await state.openCanvas(project.id, canvas.id)).ok);
+    const disk = await read();
+    assert.deepEqual(state.getActiveCanvas().nodes, disk.nodes);
+    return disk;
+  }
+  async function restore(raw: unknown) {
+    const draft = decodeDraft(key, JSON.stringify(raw));
+    assert.ok(draft);
+    const saved = { ...await read(), revision: undefined };
+    useAppStore.setState({
+      activeProjectId: project.id, activeCanvasId: canvas.id, projects: [project],
+      canvases: { [project.id + ':' + canvas.id]: saved }, accountStatus: { signedIn: false },
+      loadSessions: async () => {}, refreshCanvasMediaHealth: async () => {},
+    });
+    assert.ok(state.restoreCanvasDraft(key, draft, saved));
+    return reopen();
+  }
+  return { initial: { ...await read(), revision: undefined }, write, restore, reopen, state,
+    flush, saves: () => saves, current: useAppStore.getState };
+}
+
+const graph = ({ nodes, edges, groups }: CanvasDocument) => ({ nodes, edges, groups });
+
+test('retained Redos preserve later moves, additions, deletions and links on disk', async t => {
+  const { initial, write, restore, reopen, state } = await unversionedStore(t);
+  const canvas = { ...initial, nodes: [...initial.nodes, node('local', 2200)] };
+  const first = { ...canvas, nodes: [...canvas.nodes, node('one', 2800)] };
+  const second = { ...first, nodes: [...first.nodes, node('two', 3400)] };
+  const saved = await restore({ canvas, past: [graph(initial)], future: [
+    graph(first), graph(second), { ...graph(initial), fields: { name: 'Old' } },
+  ] });
+  saved.nodes = [...saved.nodes.filter(n => n.id !== 'deleted'), node('remote', 4000)];
+  saved.nodes[0].position.x = 130;
+  saved.edges = [{ id: 'link', source: 'a', target: 'remote' }];
+  await write(saved);
+  await reopen();
+  for (const id of ['one', 'two']) {
+    state.redo();
+    const disk = await reopen();
+    assert.equal(disk.nodes[0].position.x, 130);
+    assert.ok(disk.nodes.some(n => n.id === 'remote'));
+    assert.ok(!disk.nodes.some(n => n.id === 'deleted'));
+    assert.ok(disk.nodes.some(n => n.id === id));
+    assert.deepEqual(disk.edges, saved.edges);
+    if (id === 'one') {
+      disk.nodes.find(n => n.id === 'one')!.position.x = 2950;
+      await write(disk);
+      await reopen();
+    } else {
+      assert.equal(disk.nodes.find(n => n.id === 'one')?.position.x, 2950);
+    }
+  }
+});
+
+test('Undo retires a linked duplicate without changing the timestamp, saving or offering Redo', async t => {
+  const { initial, write, restore, reopen, state, flush, saves, current } = await unversionedStore(t);
+  const groups = initial.groups!.map(g => ({ ...g, nodeIds: [...g.nodeIds, 'copy'] }));
+  const canvas = { ...initial, nodes: [...initial.nodes, node('copy', 2200)], groups };
+  const step = { ...graph(initial), groupEdit: { groups, moved: [], copy: true }, recoveryBase: graph(canvas) };
+  const saved = await restore({ base: initial, canvas, past: [step], future: [] });
+  saved.edges = [{ id: 'new-link', source: 'a', target: 'copy' }];
+  await write(saved);
+  const disk = await reopen();
+  const before = saves();
+  const stamp = state.getActiveCanvas().updatedAt;
+  assert.ok(current().canUndo);
+  state.undo();
+  assert.equal(current().canUndo, false);
+  assert.equal(current().canRedo, false);
+  state.redo();
+  await flush();
+  assert.equal(saves(), before);
+  assert.equal(state.getActiveCanvas().updatedAt, stamp);
+  assert.deepEqual(graph(await reopen()), graph(disk));
+});
+
+for (const count of [1, 2, 5]) {
+  test(`Undo removes ${count} recovered member copies and preserves a saved resize after reopening`, async t => {
+    const { initial, write, restore, reopen, state } = await unversionedStore(t);
+    let canvas = initial;
+    const past = [];
+    for (let i = 0; i < count; i++) {
+      const id = 'copy-' + i;
+      const groups = canvas.groups!.map(g => ({ ...g, nodeIds: [...g.nodeIds, id] }));
+      past.push({ ...graph(canvas), groupEdit: { groups, moved: [], copy: true } });
+      canvas = { ...canvas, nodes: [...canvas.nodes, node(id, 2000 + 600 * i)], groups };
+    }
+    const resized = structuredClone(initial);
+    resized.groups![0].padding!.bottom = 350;
+    await write(resized);
+    await restore({ canvas, past, future: [] });
+    for (let i = count - 1; i >= 0; i--) {
+      state.undo();
+      const disk = await reopen();
+      assert.deepEqual(disk.nodes.map(n => n.id), past[i].nodes.map(n => n.id));
+      assert.equal(disk.groups![0].padding!.bottom, 350);
+    }
+  });
+}
 
 for (const withBase of [true, false]) for (const action of ['lock', 'copy member', 'undo copy']) {
   test(`legacy recovery preserves disk edits after ${action} (base: ${withBase})`, async t => {

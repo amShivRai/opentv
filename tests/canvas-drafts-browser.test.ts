@@ -377,6 +377,7 @@ for (const action of ['restore', 'discard']) {
     }, button);
     assert.deepEqual(requests, { requests: 1, disabled: true });
     if (screenshots && action === 'restore') await page.screenshot({ path: path.join(screenshots, 'busy.png') });
+    if (action === 'restore') page.once('dialog', dialog => dialog.accept());
     await page.evaluate(() => (window as Window & { resumeDraft?: () => void }).resumeDraft?.());
     await page.waitForSelector(button, { hidden: true });
   });

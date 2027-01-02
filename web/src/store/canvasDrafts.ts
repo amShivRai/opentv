@@ -69,12 +69,13 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   // A legacy recovery marker on either stack can affect the other.
   const legacy = [...raw.past, ...future].some((item: CanvasHistorySnapshot) =>
     ((item.fields !== undefined && !recordedSplit(item)) || item.recoveryBase !== undefined) && !validComparison(item));
-  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined ||
-    (!base && !legacy && savedMemberCopies(raw, current, reference)));
+  const copies = diverged && !base && !legacy && savedMemberCopies(raw, current, reference);
+  const sameRevision = raw.canvas.revision === current.revision && (!diverged || redoCount !== undefined || !!copies);
   // On conflict, replay no deletion for a damaged group. Its latest members
   // may exist only in the remote document, outside the draft's node set.
   const fallback = base && !sameRevision ? base.groups : current.groups;
   let canvas = repairGroups(raw.canvas, fallback);
+  if (copies) canvas = copies;
   // Capture the same viewport in the recovered document and its Undo comparison.
   // A pan does not change the revision.
   const before = base?.viewport;
@@ -120,6 +121,13 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
     past: repairHistory(raw.past, true),
     future: repairHistory(future, false),
   };
+  if (redoCount !== undefined) {
+    // Each proven addition starts at its own predecessor, even after a later
+    // ambiguous entry was dropped. Replaying a full snapshot loses newer edits.
+    draft.future = draft.future.map((entry, i, stack) => ({
+      ...entry, recoveryBase: historyState(i ? stack[i - 1] : canvas),
+    }));
+  }
   if (sameRevision) return draft;
   // A background job may have added outputs since the crash. Avoid replaying
   // old undo entries across revisions. Undo only the changes made by recovery.
@@ -130,26 +138,31 @@ export function recoverDraft(raw: CanvasDraft, current: CanvasDocument) {
   return { ...result, past: recoveryHistory(target, result.canvas), future: [] };
 }
 
-// A remote resize can reach the renderer after the last member copy was saved.
-// Keep the copy commands only when they lead exactly to disk and the draft
-// differs from that endpoint solely in group padding.
+// Disk may contain the state before the copies or after the last one.
+// Verify every transition before treating a padding-only change as independent.
 function savedMemberCopies(
   raw: { past: CanvasHistorySnapshot[]; future: CanvasHistorySnapshot[] },
   saved: CanvasDocument, canvas: CanvasDocument,
 ) {
-  if (!raw.past.at(-1)?.groupEdit?.copy || raw.future.length || !sameMetadata(saved, canvas)) return false;
+  const last = raw.past.at(-1);
+  if (!last?.groupEdit?.copy || raw.future.length || !sameMetadata(saved, canvas) || !validGroupEdit(last)) return false;
   // Draft encoding drops nested undefined properties from newly copied nodes.
   const persisted: CanvasDocument = { ...saved, nodes: JSON.parse(JSON.stringify(saved.nodes)) };
   const withoutPadding = (doc: CanvasDocument) => doc.groups?.map(({ padding, ...group }) => group);
-  if (!sameJson(withoutPadding(saved), withoutPadding(canvas)) ||
-      !sameGraph(persisted, { ...canvas, groups: saved.groups })) return false;
-  let endpoint = persisted;
+  const written = { ...canvas, groups: last.groupEdit.groups };
+  if (!sameJson(withoutPadding(written), withoutPadding(canvas))) return false;
+  let endpoint: CanvasDocument = written;
   for (const step of [...raw.past].reverse()) {
     if (!step.groupEdit?.copy || step.fields || step.recoveryBase || step.gridSplit ||
         !validGroupEdit(step) || !memberComparison(step, endpoint, true)) return false;
     endpoint = { ...endpoint, nodes: step.nodes, edges: step.edges, groups: step.groups };
   }
-  return true;
+  for (const candidate of [endpoint, written]) {
+    if (!sameJson(withoutPadding(saved), withoutPadding(candidate)) ||
+        !sameGraph(persisted, { ...candidate, groups: saved.groups })) continue;
+    return reconcileWithConflicts(canvas, persisted, candidate).canvas;
+  }
+  return false;
 }
 
 // No proven Undo chain returns undefined. Otherwise keep only the initial

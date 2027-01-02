@@ -1298,6 +1298,18 @@ function createAppStore(
     const { edit: restored, inverse } = snapshot.recoveryBase
       ? state.reconcileRecovery!(current, snapshot)
       : historyEdit(current, snapshot);
+    // Replay returns the live object when a later edit owns the copied card.
+    // Retire only that command without mutating the canvas or creating a Redo.
+    if (restored === current) {
+      const nextPast = undo ? past.slice(0, -1) : past;
+      const nextFuture = undo ? future : future.slice(1);
+      store.setState({
+        historyPast: { ...state.historyPast, [key]: nextPast },
+        historyFuture: { ...state.historyFuture, [key]: nextFuture },
+        canUndo: nextPast.length > 0, canRedo: nextFuture.length > 0,
+      });
+      return;
+    }
     restored.updatedAt = new Date().toISOString();
     const nextPast = undo ? remainingHistory(current, snapshot, past.slice(0, -1)) : [...past, inverse].slice(-50);
     const nextFuture = undo ? [inverse, ...future].slice(0, 50) : remainingHistory(current, snapshot, future.slice(1));

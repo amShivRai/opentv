@@ -490,7 +490,9 @@ test('a later Redo that moves a card does not discard earlier additions', async 
     const draft = recoverDraft({ canvas, past: [add(), add('1')], future: [...prefix, moved, add('1', '2', '3', '4')] }, current);
     assert.equal(draft.past.length, 2);
     assert.deepEqual(replayHistory(draft.canvas, draft.past[1]).edit.nodes, add('1').nodes);
-    assert.deepEqual(draft.future, prefix);
+    assert.deepEqual(draft.future, prefix.map(entry => ({
+      ...entry, recoveryBase: { ...add('1', '2'), fields: undefined },
+    })));
   }
 });
 
@@ -526,7 +528,7 @@ test('only a retained Redo can affect a proven chain of unversioned additions', 
     const next = add(...ids, 'next');
     for (const last of [legacy, { ...next, recoveryBase: null }, { ...next, fields: {} }]) {
       const r = recoverDraft({ canvas, past, future: [next, last] }, current);
-      assert.deepEqual(r.future, [next]);
+      assert.deepEqual(r.future, [{ ...next, recoveryBase: { ...add(...ids), fields: undefined } }]);
       assert.deepEqual(r.past, past);
       assert.deepEqual(replayHistory(r.canvas, r.past.at(-1)).edit.nodes, past.at(-1)!.nodes);
       assert.deepEqual(replayHistory(r.canvas, r.future[0]).edit.nodes, next.nodes);
